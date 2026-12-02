@@ -1,13 +1,3 @@
-// Nonogram solver v2 — BP-guided search.
-// Architecture: exact-DP line solving (worklist, to a fixed point) ->
-// loopy belief propagation (exact-DP factor messages, Float64) ->
-// agreement decimation (fix cells where the row and column messages each
-// confidently agree) -> BP-guided DFS fallback (one cell per node,
-// chronological backtracking, line-based branching in the endgame).
-// All budgets are deterministic work counts (line-solve calls, BP sweeps,
-// DFS nodes) — never the wall clock — and there is no randomness, so two
-// runs agree byte for byte. Unknown cells are answered '.' (a wrong grid
-// scores 0 for that puzzle but the entry still passes the format).
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -19,16 +9,14 @@ const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const sigmoid = (x) => 1 / (1 + Math.exp(-x));
 const logit = (p) => Math.log(p / (1 - p));
+const logSig = (x) => (x >= 0 ? -Math.log1p(Math.exp(-x)) : x - Math.log1p(Math.exp(x)));
 
-// Per-puzzle globals (set by solvePuzzle).
 let W, H, ROWC, COLC;
-// Line-solve scratch (boolean DP).
 let FW, BW, PREF, DIFF, LINE;
-// Worklist.
 let Q, DROW, DCOL, QH, QT;
-// BP scratch.
-let F0, F1, PF, FWf, BWf;
-// BP messages (log-odds), persistent across rounds within a puzzle.
+let F0, F1, PF, FWf, BWf, PRE, PREN;
+let WORK = 0;
+const WORKCAP = 600000;
 let RLO, CLO;
 
 function allocScratch(maxL, maxK) {
@@ -42,10 +30,10 @@ function allocScratch(maxL, maxK) {
   PF = new Float64Array(maxL);
   FWf = new Float64Array((maxL + 1) * (maxK + 1));
   BWf = new Float64Array((maxL + 1) * (maxK + 1));
+  PRE = new Float64Array(maxL + 1);
+  PREN = new Int16Array(maxL + 1);
 }
 
-// Solve one line in place in LINE (length L, block lengths in clues).
-// Returns the number of cells forced, or -1 when no placement fits.
 function solveLine(L, clues) {
   const k = clues.length;
   const K1 = k + 1;
@@ -123,7 +111,6 @@ function solveLine(L, clues) {
   return changed;
 }
 
-// Grid state: g (Int8Array), runk/cunk (unknown counts per row/col), unk.
 function makeState(grid) {
   const runk = new Int16Array(H), cunk = new Int16Array(W);
   let unk = 0;
@@ -180,8 +167,6 @@ function linePut(st, isRow, idx, L) {
   }
 }
 
-// Worklist propagation from the seed lines. Returns 'solved' | 'stuck' |
-// 'contradiction' | 'budget'. ctr counts line-solve calls against ctr.cap.
 function propagate(st, ctr, seeds) {
   QH = 0;
   QT = 0;
@@ -196,6 +181,7 @@ function propagate(st, ctr, seeds) {
     }
   }
   while (QH < QT) {
+    if (WORK >= WORKCAP) return 'budget';
     if (ctr.n >= ctr.cap) return 'budget';
     const id = Q[QH++];
     const isRow = id < H;
@@ -205,6 +191,7 @@ function propagate(st, ctr, seeds) {
     const L = lineGet(st, isRow, idx);
     const clues = isRow ? ROWC[idx] : COLC[idx];
     ctr.n++;
+    WORK++;
     const r = solveLine(L, clues);
     if (r < 0) return 'contradiction';
     if (r > 0) linePut(st, isRow, idx, L);
@@ -212,11 +199,13 @@ function propagate(st, ctr, seeds) {
   return st.unk === 0 ? 'solved' : 'stuck';
 }
 
-// Weighted DP: per-cell filled marginals of one line, given per-cell
-// factors F0/F1 (empty/filled). Writes PF, returns false when no placement
-// has positive weight (line unsatisfiable under the known cells).
-function lineMarginals(L, clues) {
+function sumMarginals(L, clues) {
   const k = clues.length, K1 = k + 1;
+  for (let j = 0; j < L; j++) {
+    if (LINE[j] === FILLED) { F1[j] = 1; F0[j] = 0; }
+    else if (LINE[j] === EMPTY) { F1[j] = 0; F0[j] = 1; }
+    else { const p = sigmoid(INLO[j]); F1[j] = p; F0[j] = 1 - p; }
+  }
   const blockProd = (s, e) => {
     let p = 1;
     for (let t = s; t < e; t++) { if (F1[t] === 0) return 0; p *= F1[t]; }
@@ -283,59 +272,147 @@ function lineMarginals(L, clues) {
   return true;
 }
 
-// Loopy BP: iterate row/column factor messages (log-odds, damped, warm
-// start). Returns {iters, contradiction}.
-function runBP(st, maxIters, tol, damp) {
+function maxLogOdds(L, clues) {
+  const k = clues.length, K1 = k + 1;
+  const NEG = -Infinity;
+  for (let j = 0; j < L; j++) {
+    if (LINE[j] === FILLED) { F1[j] = 0; F0[j] = NEG; }
+    else if (LINE[j] === EMPTY) { F1[j] = NEG; F0[j] = 0; }
+    else { F1[j] = logSig(INLO[j]); F0[j] = logSig(-INLO[j]); }
+  }
+  PRE[0] = 0;
+  PREN[0] = 0;
+  for (let i = 0; i < L; i++) {
+    PRE[i + 1] = PRE[i] + (F1[i] === NEG ? 0 : F1[i]);
+    PREN[i + 1] = PREN[i] + (F1[i] === NEG ? 1 : 0);
+  }
+  const blockSum = (s, e) => (PREN[e] - PREN[s] > 0 ? NEG : PRE[e] - PRE[s]);
+  FWf.fill(NEG);
+  BWf.fill(NEG);
+  FWf[0] = 0;
+  for (let i = 1; i <= L; i++) {
+    for (let b = 0; b <= k; b++) {
+      let v = FWf[(i - 1) * K1 + b] + F0[i - 1];
+      if (b > 0) {
+        const c = clues[b - 1], s = i - c;
+        if (s >= 0) {
+          const preW = s === 0 ? (b - 1 === 0 ? 0 : NEG) : FWf[(s - 1) * K1 + b - 1] + F0[s - 1];
+          const bv = preW + blockSum(s, i);
+          if (bv > v) v = bv;
+        }
+      }
+      FWf[i * K1 + b] = v;
+    }
+  }
+  if (FWf[L * K1 + k] === NEG) return false;
+  BWf[L * K1] = 0;
+  for (let i = L - 1; i >= 0; i--) {
+    for (let b = 0; b <= k; b++) {
+      let v = BWf[(i + 1) * K1 + b] + F0[i];
+      if (b > 0) {
+        const c = clues[k - b], e = i + c;
+        if (e <= L) {
+          const suf = e === L ? (b - 1 === 0 ? 0 : NEG) : BWf[(e + 1) * K1 + b - 1] + F0[e];
+          const bv = suf + blockSum(i, e);
+          if (bv > v) v = bv;
+        }
+      }
+      BWf[i * K1 + b] = v;
+    }
+  }
+  for (let j = 0; j < L; j++) {
+    let m0 = NEG;
+    for (let b = 0; b <= k; b++) {
+      const v = FWf[j * K1 + b] + BWf[(j + 1) * K1 + k - b];
+      if (v > m0) m0 = v;
+    }
+    m0 += F0[j];
+    let m1 = NEG;
+    for (let b = 0; b < k; b++) {
+      const c = clues[b];
+      for (let s = Math.max(0, j - c + 1); s <= Math.min(j, L - c); s++) {
+        const e = s + c;
+        const preW = s === 0 ? (b === 0 ? 0 : NEG) : FWf[(s - 1) * K1 + b] + F0[s - 1];
+        if (preW === NEG) continue;
+        const suf = e === L ? (k - b - 1 === 0 ? 0 : NEG) : BWf[(e + 1) * K1 + k - b - 1] + F0[e];
+        if (suf === NEG) continue;
+        const v = preW + blockSum(s, e) + suf;
+        if (v > m1) m1 = v;
+      }
+    }
+    PF[j] = (m1 - m0) - INLO[j];
+  }
+  return true;
+}
+
+let INLO;
+
+function bpPhase(max, maxIters, tol, damp) {
   let iters = 0, maxDelta = 0;
   for (let it = 0; it < maxIters; it++) {
+    if (WORK >= WORKCAP) return { iters, contradiction: false, budget: true };
     iters++;
     maxDelta = 0;
     for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) { LINE[x] = CUR.g[y * W + x]; INLO[x] = CLO[y * W + x]; }
+      const ok = max ? maxLogOdds(W, ROWC[y]) : sumMarginals(W, ROWC[y]);
+      if (!ok) return { iters, contradiction: true };
       for (let x = 0; x < W; x++) {
-        const cell = st.g[y * W + x];
-        if (cell === FILLED) { F1[x] = 1; F0[x] = 0; }
-        else if (cell === EMPTY) { F1[x] = 0; F0[x] = 1; }
-        else { const p = sigmoid(CLO[y * W + x]); F1[x] = p; F0[x] = 1 - p; }
-      }
-      if (!lineMarginals(W, ROWC[y])) return { iters, contradiction: true };
-      for (let x = 0; x < W; x++) {
-        if (st.g[y * W + x] !== UNKNOWN) continue;
-        const pIn = clamp(sigmoid(CLO[y * W + x]), 1e-6, 1 - 1e-6);
-        const pOut = clamp(PF[x], 1e-6, 1 - 1e-6);
-        const lo = clamp(logit(pOut) - logit(pIn), -20, 20);
+        if (CUR.g[y * W + x] !== UNKNOWN) continue;
         const idx = y * W + x;
+        let lo;
+        if (max) {
+          lo = clamp(PF[x], -20, 20);
+        } else {
+          const pIn = clamp(sigmoid(CLO[idx]), 1e-6, 1 - 1e-6);
+          const pOut = clamp(PF[x], 1e-6, 1 - 1e-6);
+          lo = clamp(logit(pOut) - logit(pIn), -20, 20);
+        }
         const nv = damp * RLO[idx] + (1 - damp) * lo;
         maxDelta = Math.max(maxDelta, Math.abs(nv - RLO[idx]));
         RLO[idx] = nv;
       }
     }
     for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) { LINE[y] = CUR.g[y * W + x]; INLO[y] = RLO[y * W + x]; }
+      const ok = max ? maxLogOdds(H, COLC[x]) : sumMarginals(H, COLC[x]);
+      if (!ok) return { iters, contradiction: true };
       for (let y = 0; y < H; y++) {
-        const cell = st.g[y * W + x];
-        if (cell === FILLED) { F1[y] = 1; F0[y] = 0; }
-        else if (cell === EMPTY) { F1[y] = 0; F0[y] = 1; }
-        else { const p = sigmoid(RLO[y * W + x]); F1[y] = p; F0[y] = 1 - p; }
-      }
-      if (!lineMarginals(H, COLC[x])) return { iters, contradiction: true };
-      for (let y = 0; y < H; y++) {
-        if (st.g[y * W + x] !== UNKNOWN) continue;
-        const pIn = clamp(sigmoid(RLO[y * W + x]), 1e-6, 1 - 1e-6);
-        const pOut = clamp(PF[y], 1e-6, 1 - 1e-6);
-        const lo = clamp(logit(pOut) - logit(pIn), -20, 20);
+        if (CUR.g[y * W + x] !== UNKNOWN) continue;
         const idx = y * W + x;
+        let lo;
+        if (max) {
+          lo = clamp(PF[y], -20, 20);
+        } else {
+          const pIn = clamp(sigmoid(RLO[idx]), 1e-6, 1 - 1e-6);
+          const pOut = clamp(PF[y], 1e-6, 1 - 1e-6);
+          lo = clamp(logit(pOut) - logit(pIn), -20, 20);
+        }
         const nv = damp * CLO[idx] + (1 - damp) * lo;
         maxDelta = Math.max(maxDelta, Math.abs(nv - CLO[idx]));
         CLO[idx] = nv;
       }
     }
+    WORK += W + H;
     if (maxDelta < tol) break;
   }
   return { iters, contradiction: false };
 }
 
-// Verify a full grid against all clues.
-function checkSolution(g, pz) {
-  const { width: w, height: h } = pz;
+let CUR;
+
+function runBP(iters, tol, damp) {
+  let n = 0;
+  const a = bpPhase(false, iters, tol, damp);
+  n += a.iters;
+  if (a.contradiction) return { iters: n, contradiction: true, budget: false };
+  if (a.budget) return { iters: n, contradiction: false, budget: true };
+  const b = bpPhase(true, iters, tol, damp);
+  n += b.iters;
+  return { iters: n, contradiction: b.contradiction, budget: !!b.budget };
+}
+
+function checkSolution(g) {
   const lineOk = (cells, clues) => {
     const runs = [];
     let run = 0;
@@ -345,25 +422,33 @@ function checkSolution(g, pz) {
     for (let i = 0; i < runs.length; i++) if (runs[i] !== clues[i]) return false;
     return true;
   };
-  for (let y = 0; y < h; y++) {
+  for (let y = 0; y < H; y++) {
     const row = [];
-    for (let x = 0; x < w; x++) row.push(g[y * w + x]);
-    if (!lineOk(row, pz.rows[y])) return false;
+    for (let x = 0; x < W; x++) row.push(g[y * W + x]);
+    if (!lineOk(row, ROWC[y])) return false;
   }
-  for (let x = 0; x < w; x++) {
+  for (let x = 0; x < W; x++) {
     const col = [];
-    for (let y = 0; y < h; y++) col.push(g[y * w + x]);
-    if (!lineOk(col, pz.cols[x])) return false;
+    for (let y = 0; y < H; y++) col.push(g[y * W + x]);
+    if (!lineOk(col, COLC[x])) return false;
   }
   return true;
 }
 
-// BP-guided DFS fallback (chronological backtracking). Node budget caps the
-// work. Returns true when the state ends solved.
+function decodeCheck(st, dec) {
+  for (let i = 0; i < W * H; i++) {
+    dec[i] = st.g[i] !== UNKNOWN ? st.g[i] : (sigmoid(RLO[i] + CLO[i]) >= 0.5 ? FILLED : EMPTY);
+  }
+  return checkSolution(dec);
+}
+
 function dfsFallback(st, allSeeds, maxNodes) {
   const stack = [];
   let nodes = 0;
   const ctr = { n: 0, cap: 2000000 };
+  const dec = new Int8Array(W * H);
+  let endgameSeeded = false;
+  CUR = st;
   const backtrack = () => {
     while (stack.length) {
       const f = stack[stack.length - 1];
@@ -388,17 +473,20 @@ function dfsFallback(st, allSeeds, maxNodes) {
     return false;
   };
   while (nodes < maxNodes) {
+    if (WORK >= WORKCAP) return false;
     if (st.unk === 0) return true;
     const endgame = st.unk <= 120;
     let best = -1, bestB = 0.5;
     if (!endgame) {
-      const bp = runBP(st, 30, 0.02, 0.5);
+      const bp = runBP(3, 0.02, 0.5);
+      if (bp.budget) return false;
       if (bp.contradiction) {
         const bt = backtrack();
         if (bt === 'solved') return true;
         if (bt === false) return false;
         continue;
       }
+      if (decodeCheck(st, dec)) { st.g.set(dec); st.unk = 0; return true; }
       let bestConf = -1;
       for (let i = 0; i < W * H; i++) {
         if (st.g[i] !== UNKNOWN) continue;
@@ -407,6 +495,18 @@ function dfsFallback(st, allSeeds, maxNodes) {
         if (conf > bestConf) { bestConf = conf; best = i; bestB = b; }
       }
     } else {
+      if (!endgameSeeded) {
+        endgameSeeded = true;
+        const bp0 = runBP(3, 0.02, 0.5);
+        if (bp0.budget) return false;
+        if (bp0.contradiction) {
+          const bt = backtrack();
+          if (bt === 'solved') return true;
+          if (bt === false) return false;
+          continue;
+        }
+        if (decodeCheck(st, dec)) { st.g.set(dec); st.unk = 0; return true; }
+      }
       let bi = -1, bn = Infinity, isRow = true;
       for (let y = 0; y < H; y++) {
         if (st.runk[y] > 0 && st.runk[y] < bn) { bn = st.runk[y]; bi = y; isRow = true; }
@@ -423,10 +523,6 @@ function dfsFallback(st, allSeeds, maxNodes) {
           if (st.g[y * W + bi] === UNKNOWN) { best = y * W + bi; break; }
         }
       }
-      // Value order from the most recent BP beliefs (audit suggestion 2:
-      // bestB used to stay 0.5 here, so the endgame always tried FILLED
-      // first). The beliefs are from the last non-endgame BP run, which is
-      // the state a few decisions ago — fresh enough for ordering.
       if (best !== -1) bestB = sigmoid(RLO[best] + CLO[best]);
     }
     if (best === -1) return true;
@@ -459,6 +555,7 @@ function solvePuzzle(puzzle) {
   for (const c of ROWC) maxK = Math.max(maxK, c.length);
   for (const c of COLC) maxK = Math.max(maxK, c.length);
   allocScratch(maxL, maxK);
+  INLO = new Float64Array(maxL);
   Q = new Int32Array(W * H + H + W + 16);
   DROW = new Uint8Array(H);
   DCOL = new Uint8Array(W);
@@ -466,47 +563,56 @@ function solvePuzzle(puzzle) {
   CLO = new Float64Array(W * H);
   const grid = new Int8Array(W * H).fill(UNKNOWN);
   const st = makeState(grid);
+  CUR = st;
   const allSeeds = [];
   for (let y = 0; y < H; y++) allSeeds.push(y);
   for (let x = 0; x < W; x++) allSeeds.push(H + x);
   const ctr = { n: 0, cap: 2000000 };
+  const dec = new Int8Array(W * H);
   let r = propagate(st, ctr, allSeeds);
   if (r === 'solved') return st.g;
   if (r !== 'stuck') return st.g;
-  // Agreement decimation: fix cells where the row and column messages each
-  // confidently agree; apply in subgroups of 25 so one bad subgroup does not
-  // discard the whole round's progress.
-  const maxDim = Math.max(W, H);
+  const snap0 = cloneState(st);
+  let stallRounds = 0;
+  let decWhy = 'round-cap';
   for (let round = 0; round < 400; round++) {
-    const bp = runBP(st, 30, 0.02, 0.5);
-    if (bp.contradiction) break;
+    const unkBefore = st.unk;
+    const bp = runBP(30, 0.02, 0.5);
+    if (bp.contradiction) { decWhy = 'contradiction'; break; }
+    if (bp.budget) break;
+    if (decodeCheck(st, dec)) { st.g.set(dec); st.unk = 0; return st.g; }
     const batch = [];
+    let best = -1, bestConf = -1, bestB = 0.5;
     for (let i = 0; i < W * H; i++) {
       if (st.g[i] !== UNKNOWN) continue;
+      const b = sigmoid(RLO[i] + CLO[i]);
+      const conf = Math.abs(b - 0.5);
+      if (conf > bestConf) { bestConf = conf; best = i; bestB = b; }
       const br = sigmoid(RLO[i]), bc = sigmoid(CLO[i]);
-      const conf = Math.min(Math.abs(br - 0.5), Math.abs(bc - 0.5));
-      if (br >= 0.9 && bc >= 0.9) batch.push([i, FILLED, conf]);
-      else if (br <= 0.1 && bc <= 0.1) batch.push([i, EMPTY, conf]);
+      if (br >= 0.9 && bc >= 0.9) batch.push([i, FILLED, Math.min(br, bc) - 0.5]);
+      else if (br <= 0.1 && bc <= 0.1) batch.push([i, EMPTY, 0.5 - Math.max(br, bc)]);
     }
-    if (!batch.length) {
-      // No confident cell: take the single most-confident one.
-      let best = -1, bestConf = -1, bestB = 0.5;
-      for (let i = 0; i < W * H; i++) {
-        if (st.g[i] !== UNKNOWN) continue;
-        const b = sigmoid(RLO[i] + CLO[i]);
-        const conf = Math.abs(b - 0.5);
-        if (conf > bestConf) { bestConf = conf; best = i; bestB = b; }
-      }
-      if (best === -1) break;
-      batch.push([best, bestB >= 0.5 ? FILLED : EMPTY, bestConf]);
-    }
+    if (best === -1) break;
     batch.sort((a, b) => b[2] - a[2]);
-    const fixes = batch.slice(0, 200);
+    const fixes = batch.length ? batch.slice(0, 200).map(([i, v]) => [i, v]) : [[best, bestB >= 0.5 ? FILLED : EMPTY]];
     let bad = false;
     for (let i = 0; i < fixes.length; i += 25) {
       const sub = fixes.slice(i, i + 25);
       const snap = cloneState(st);
-      for (const [c, v] of sub) setCell(st, c, v);
+      let clash = false;
+      for (const [c, v] of sub) {
+        if (st.g[c] !== UNKNOWN) {
+          if (st.g[c] !== v) { clash = true; break; }
+        } else setCell(st, c, v);
+      }
+      if (clash) {
+        st.g.set(snap.g);
+        st.runk.set(snap.runk);
+        st.cunk.set(snap.cunk);
+        st.unk = snap.unk;
+        bad = true;
+        break;
+      }
       const r2 = propagate(st, ctr, allSeeds);
       if (r2 === 'solved') return st.g;
       if (r2 === 'contradiction') {
@@ -518,15 +624,29 @@ function solvePuzzle(puzzle) {
         break;
       }
     }
-    if (bad) break;
+    if (bad) { decWhy = 'contradiction'; break; }
     if (st.unk === 0) return st.g;
+    if (fixes.length <= 1 && unkBefore - st.unk < 5) {
+      if (++stallRounds >= 3) { decWhy = 'stall'; break; }
+    } else stallRounds = 0;
   }
   if (st.unk === 0) return st.g;
-  // DFS fallback on the residual (bounded nodes by size).
+  if (WORK >= WORKCAP) {
+    if (decodeCheck(st, dec)) { st.g.set(dec); st.unk = 0; }
+    return st.g;
+  }
+  if (decWhy === 'contradiction') {
+    st.g.set(snap0.g);
+    st.runk.set(snap0.runk);
+    st.cunk.set(snap0.cunk);
+    st.unk = snap0.unk;
+  }
+  const maxDim = Math.max(W, H);
   const maxNodes = maxDim <= 30 ? 2000 : maxDim <= 50 ? 1500 : 800;
   RLO.fill(0);
   CLO.fill(0);
   dfsFallback(st, allSeeds, maxNodes);
+  if (st.unk > 0 && decodeCheck(st, dec)) { st.g.set(dec); st.unk = 0; }
   return st.g;
 }
 
