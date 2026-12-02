@@ -5,8 +5,11 @@
 [![reward](https://make.fun/badge/nonogram-solver-01-run-20261202/zaidanainunn/nonogram-solver-01-run-20261202/reward.svg)](https://make.fun/bounty/nonogram-solver-01-run-20261202)
 
 A single Node 22 program that solves 10 nonograms in one run (max 60 s, deterministic):
-bitset line solver (DP) to fixed point, multi-pass probing with agreement forcing, then
-budgeted DFS. Practice score 600,000 (house baseline line-guess 1.0.0: 200,000).
+exact-DP line solving to a fixed point, loopy belief propagation (exact-DP factor
+messages, Float64), agreement decimation (fix cells where the row and column
+messages each confidently agree), then a BP-guided DFS fallback. Practice score
+900,000 (i001–i007, i009, i010 solved; i008 unsolved) vs v1's 600,000 and the house
+baseline line-guess 1.0.0 at 200,000.
 
 ## Layout
 
